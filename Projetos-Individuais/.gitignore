@@ -1,0 +1,12 @@
+# Arquivos de ambiente e credenciais
+.env
+.env.*
+
+# Permite compartilhar um modelo sem credenciais
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
