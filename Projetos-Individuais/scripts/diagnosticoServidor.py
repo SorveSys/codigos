@@ -1,8 +1,11 @@
 import math
 import os
 import unicodedata
-from dataclasses import dataclass
+
+from dataclasses import dataclass, asdict
 from pathlib import Path
+import argparse
+import json
 
 import mysql.connector
 import pandas as pd
@@ -297,6 +300,107 @@ def filtrar_registros_alerta(df_validos: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
+def filtrar_alertas_recentes(
+    df_alertas: pd.DataFrame,
+    minutos: int = 15,
+    agora: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """
+    Retorna somente os alertas Moderados e Críticos registrados
+    nos últimos N minutos.
+    """
+    if df_alertas.empty:
+        return df_alertas.copy()
+
+    if agora is None:
+        agora = pd.Timestamp.now()
+
+    inicio = agora - pd.Timedelta(minutes=minutos)
+
+    recentes = df_alertas[
+        (df_alertas["dt_hora"] >= inicio)
+        & (df_alertas["dt_hora"] <= agora)
+    ].copy()
+
+    return recentes.sort_values(
+        ["dt_hora", "id_servidor"]
+    ).reset_index(drop=True)
+
+def identificar_correlacoes_relevantes(
+    resultados_historicos: list[ResultadoCorrelacao],
+    df_alertas_recentes: pd.DataFrame,
+) -> list[dict]:
+    """
+    Retorna somente os pares em que as duas métricas
+    apresentaram alertas nos últimos 15 minutos.
+
+    A correlação apresentada é sempre a calculada
+    com o histórico completo disponível.
+    """
+
+    correlacoes_relevantes = []
+
+    if df_alertas_recentes.empty:
+        return correlacoes_relevantes
+
+    for resultado in resultados_historicos:
+
+        # Busca os alertas recentes da primeira métrica.
+        alertas_x = df_alertas_recentes[
+            df_alertas_recentes["metrica"] == resultado.metrica_x
+        ]
+
+        # Busca os alertas recentes da segunda métrica.
+        alertas_y = df_alertas_recentes[
+            df_alertas_recentes["metrica"] == resultado.metrica_y
+        ]
+
+        # Só considera o par se as duas métricas
+        # apresentaram alertas recentes.
+        if alertas_x.empty or alertas_y.empty:
+            continue
+
+        item = asdict(resultado)
+
+        item["alertas_recentes"] = {
+            "metrica_x": {
+                "total": len(alertas_x),
+                "criticos": int(
+                    (alertas_x["categoria_alerta"] == "Crítico").sum()
+                ),
+                "moderados": int(
+                    (alertas_x["categoria_alerta"] == "Moderado").sum()
+                ),
+                "ultimo_alerta": alertas_x["dt_hora"].max(),
+            },
+            "metrica_y": {
+                "total": len(alertas_y),
+                "criticos": int(
+                    (alertas_y["categoria_alerta"] == "Crítico").sum()
+                ),
+                "moderados": int(
+                    (alertas_y["categoria_alerta"] == "Moderado").sum()
+                ),
+                "ultimo_alerta": alertas_y["dt_hora"].max(),
+            },
+        }
+
+        item["o_que_foi_identificado"] = (
+            "As duas métricas apresentaram alertas nos últimos 15 minutos "
+            "e possuem uma associação histórica."
+        )
+
+        if resultado.diagnostico_valido:
+            item["possivel_interpretacao"] = resultado.interpretacao
+        else:
+            item["possivel_interpretacao"] = (
+                "Não foi possível obter uma correlação histórica válida: "
+                f"{resultado.motivo_indisponibilidade}"
+            )
+
+        correlacoes_relevantes.append(item)
+
+    return correlacoes_relevantes
 
 def _serie_metrica_agregada(df_servidor: pd.DataFrame, nome_metrica: str) -> pd.DataFrame:
     sub = df_servidor[df_servidor["metrica"] == nome_metrica][["dt_hora", "valor"]].copy()
@@ -754,6 +858,51 @@ def analisar_servidores(
 
     return relatorios
 
+def converter_para_json(valor):
+    """Converte tipos utilizados pelo pandas para tipos aceitos pelo JSON."""
+
+    if isinstance(valor, pd.Timestamp):
+        return valor.isoformat(sep=" ")
+
+    if pd.isna(valor):
+        return None
+
+    if hasattr(valor, "item"):
+        return valor.item()
+
+    raise TypeError(f"Tipo não serializável: {type(valor)}")
+
+
+def gerar_payload_json(
+    relatorio: dict,
+    df_alertas_recentes: pd.DataFrame,
+    minutos: int = 15,
+) -> dict:
+    """
+    Organiza somente as correlações históricas
+    que possuem alertas recentes nas duas métricas.
+    """
+
+    correlacoes_relevantes = identificar_correlacoes_relevantes(
+        resultados_historicos=relatorio["resultados"],
+        df_alertas_recentes=df_alertas_recentes,
+    )
+
+    return {
+        "sucesso": True,
+
+        "servidor": {
+            "id_servidor": relatorio["id_servidor"],
+            "tipo_servidor": relatorio["tipo_servidor"],
+            "ip_servidor": relatorio["ip_servidor"],
+        },
+
+        "janela_alertas_minutos": minutos,
+
+        "total_correlacoes_relevantes": len(correlacoes_relevantes),
+
+        "correlacoes_relevantes": correlacoes_relevantes,
+    }
 
 def exibir_relatorio(
     relatorios: list[dict],
@@ -867,17 +1016,119 @@ def exibir_relatorio(
     print("\n" + "=" * largura)
 
 
+
 def main() -> None:
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Retorna os resultados em formato JSON."
+    )
+
+    parser.add_argument(
+        "--servidor-id",
+        type=int,
+        help="ID do servidor que será analisado."
+    )
+
+    args = parser.parse_args()
+
+    if args.json and args.servidor_id is None:
+        print(json.dumps({
+            "sucesso": False,
+            "erro": "O ID do servidor é obrigatório no modo JSON."
+        }, ensure_ascii=False))
+        return
+
     conexao = None
+
     try:
         conexao = conectar_banco()
-        if conexao.is_connected():
+
+        if conexao.is_connected() and not args.json:
             print("Conexão com o banco realizada com sucesso!\n")
 
         df_servidores, df_bruto = consultar_dados(conexao)
-        df_validos, registros_descartados = estruturar_e_validar_dados(df_bruto)
+
+        df_validos, registros_descartados = estruturar_e_validar_dados(
+            df_bruto
+        )
+
         df_alertas = filtrar_registros_alerta(df_validos)
-        relatorios = analisar_servidores(df_servidores, df_validos, df_alertas)
+
+        # MODO JSON: INTEGRAÇÃO COM O NODE.JS
+        if args.json:
+
+            id_servidor = args.servidor_id
+
+            df_servidor = df_servidores[
+                df_servidores["id_servidor"] == id_servidor
+            ].copy()
+
+            if df_servidor.empty:
+                print(json.dumps({
+                    "sucesso": False,
+                    "erro": f"Servidor com ID {id_servidor} não encontrado."
+                }, ensure_ascii=False))
+                return
+
+            # Mantém todas as medições válidas do histórico do servidor.
+            df_validos_servidor = df_validos[
+                df_validos["id_servidor"] == id_servidor
+            ].copy()
+
+            # Separa os alertas do servidor.
+            df_alertas_servidor = df_alertas[
+                df_alertas["id_servidor"] == id_servidor
+            ].copy()
+
+            agora = pd.Timestamp.now()
+
+            # Filtra somente alertas dos últimos 15 minutos.
+            df_alertas_recentes = filtrar_alertas_recentes(
+                df_alertas_servidor,
+                minutos=15,
+                agora=agora
+            )
+
+            # Calcula Pearson com o histórico completo.
+            # Utiliza alertas recentes somente para o resumo de alertas.
+            relatorios = analisar_servidores(
+                df_servidor,
+                df_validos_servidor,
+                df_alertas_recentes
+            )
+
+            relatorio = relatorios[0]
+
+            # Monta o JSON com as correlações históricas
+            # que possuem alertas recentes nas duas métricas.
+            payload = gerar_payload_json(
+                relatorio=relatorio,
+                df_alertas_recentes=df_alertas_recentes,
+                minutos=15
+            )
+
+            payload["gerado_em"] = agora
+
+            print(json.dumps(
+                payload,
+                ensure_ascii=False,
+                indent=2,
+                default=converter_para_json,
+                allow_nan=False
+            ))
+
+            return
+
+        # MODO TERMINAL: MANTÉM A ANÁLISE ORIGINAL
+        relatorios = analisar_servidores(
+            df_servidores,
+            df_validos,
+            df_alertas
+        )
+
         exibir_relatorio(
             relatorios=relatorios,
             total_bruto=len(df_validos) + registros_descartados,
@@ -885,8 +1136,27 @@ def main() -> None:
             total_validos=len(df_validos),
             total_alertas_relevantes=len(df_alertas),
         )
+
     except mysql.connector.Error as erro:
-        print(f"Erro ao acessar o banco MySQL: {erro}")
+
+        if args.json:
+            print(json.dumps({
+                "sucesso": False,
+                "erro": f"Erro ao acessar o banco MySQL: {erro}"
+            }, ensure_ascii=False))
+        else:
+            print(f"Erro ao acessar o banco MySQL: {erro}")
+
+    except Exception as erro:
+
+        if args.json:
+            print(json.dumps({
+                "sucesso": False,
+                "erro": str(erro)
+            }, ensure_ascii=False))
+        else:
+            raise
+
     finally:
         if conexao is not None and conexao.is_connected():
             conexao.close()
@@ -894,3 +1164,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
