@@ -141,24 +141,33 @@ def conectar_banco():
         database=db_name,
         charset="utf8mb4",
         use_unicode=True,
+        connection_timeout=15,
     )
 
 
-def consultar_dados(conexao) -> tuple[pd.DataFrame, pd.DataFrame]:
+def consultar_dados(
+    conexao,
+    servidor_ids: list[int] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Consulta os servidores e todo o histórico de monitoramento no MySQL,
-    utilizando LEFT JOIN com alerta para identificar quais medições geraram alerta.
+    Consulta os servidores e o histórico de monitoramento no MySQL,
+    filtrando por servidor_ids quando informado para evitar full scan desnecessário.
     """
-    sql_servidores = """
+    ids_filtrados = sorted({int(sid) for sid in servidor_ids}) if servidor_ids else []
+    placeholders = ", ".join(["%s"] * len(ids_filtrados))
+    clausula_where = f"WHERE s.id IN ({placeholders})" if ids_filtrados else ""
+
+    sql_servidores = f"""
         SELECT
             s.id AS id_servidor,
             s.tipo AS tipo_servidor,
             s.ip AS ip_servidor
         FROM servidor AS s
+        {clausula_where}
         ORDER BY s.id
     """
 
-    sql_registros = """
+    sql_registros = f"""
         SELECT
             r.id AS id_registro,
             s.id AS id_servidor,
@@ -168,9 +177,9 @@ def consultar_dados(conexao) -> tuple[pd.DataFrame, pd.DataFrame]:
             m.tipo AS metrica,
             r.valor,
             r.dt_hora,
-            a.id_alerta,
-            a.categoria_alerta,
-            a.descricao_alerta
+            a.id AS id_alerta,
+            a.categoria AS categoria_alerta,
+            a.descricao AS descricao_alerta
         FROM registro_monitoramento AS r
         INNER JOIN config AS cfg
             ON cfg.id = r.fk_config
@@ -180,39 +189,22 @@ def consultar_dados(conexao) -> tuple[pd.DataFrame, pd.DataFrame]:
             ON c.id = cfg.fk_componente
         INNER JOIN metrica AS m
             ON m.id = r.fk_metrica
-        LEFT JOIN (
-            SELECT
-                fk_registro,
-                MIN(id) AS id_alerta,
-                CASE
-                    WHEN MAX(CASE WHEN LOWER(REPLACE(categoria, 'í', 'i')) = 'critico' THEN 1 ELSE 0 END) = 1 THEN 'Crítico'
-                    WHEN MAX(CASE WHEN LOWER(REPLACE(categoria, 'í', 'i')) = 'moderado' THEN 1 ELSE 0 END) = 1 THEN 'Moderado'
-                    ELSE NULL
-                END AS categoria_alerta,
-                GROUP_CONCAT(
-                    DISTINCT CASE
-                        WHEN LOWER(REPLACE(categoria, 'í', 'i')) IN ('critico', 'moderado') THEN descricao
-                        ELSE NULL
-                    END
-                    ORDER BY id
-                    SEPARATOR ' | '
-                ) AS descricao_alerta
-            FROM alerta
-            GROUP BY fk_registro
-        ) AS a
+        LEFT JOIN alerta AS a
             ON a.fk_registro = r.id
+        {clausula_where}
         ORDER BY s.id, r.dt_hora, r.id
     """
 
     cursor = conexao.cursor()
     try:
-        cursor.execute(sql_servidores)
+        params = tuple(ids_filtrados) if ids_filtrados else None
+        cursor.execute(sql_servidores, params)
         servidores = cursor.fetchall()
         df_servidores = pd.DataFrame(
             servidores, columns=["id_servidor", "tipo_servidor", "ip_servidor"]
         )
 
-        cursor.execute(sql_registros)
+        cursor.execute(sql_registros, params)
         registros = cursor.fetchall()
         df_registros = pd.DataFrame(registros, columns=COLUNAS_CONSULTA)
     finally:
@@ -302,7 +294,15 @@ def estruturar_e_validar_dados(df_bruto: pd.DataFrame) -> tuple[pd.DataFrame, in
     df["metrica"] = df["metrica"].astype(str).str.strip()
     df["possui_alerta"] = df["categoria_alerta"].notna()
 
-    mascara_validos = df.apply(_valor_valido_por_metrica, axis=1)
+    # Validação vetorizada de limites por métrica (evita df.apply linha a linha)
+    mascara_validos = df["valor"].notna() & ~df["valor"].isin([float("inf"), float("-inf")])
+    for nome_metrica, (minimo, maximo) in LIMITES_VALIDOS_METRICA.items():
+        eh_metrica = df["metrica"] == nome_metrica
+        if minimo is not None:
+            mascara_validos &= (~eh_metrica) | (df["valor"] >= minimo)
+        if maximo is not None:
+            mascara_validos &= (~eh_metrica) | (df["valor"] <= maximo)
+
     df_validos = df[mascara_validos].copy()
     df_validos = df_validos.sort_values(["id_servidor", "dt_hora"]).reset_index(drop=True)
 
@@ -1093,7 +1093,23 @@ def main() -> None:
         help="ID do servidor que será analisado."
     )
 
+    parser.add_argument(
+        "--servidor-ids",
+        type=str,
+        help="Lista de IDs de servidores separados por vírgula (ex.: 1,2,5)."
+    )
+
     args = parser.parse_args()
+
+    ids_alvo = None
+    if args.servidor_id is not None:
+        ids_alvo = [args.servidor_id]
+    elif args.servidor_ids:
+        ids_alvo = [
+            int(parte.strip())
+            for parte in args.servidor_ids.split(",")
+            if parte.strip().isdigit()
+        ]
 
     conexao = None
 
@@ -1103,7 +1119,7 @@ def main() -> None:
         if conexao.is_connected() and not args.json:
             print("Conexão com o banco realizada com sucesso!\n")
 
-        df_servidores, df_bruto = consultar_dados(conexao)
+        df_servidores, df_bruto = consultar_dados(conexao, servidor_ids=ids_alvo)
 
         df_validos, registros_descartados = estruturar_e_validar_dados(
             df_bruto
